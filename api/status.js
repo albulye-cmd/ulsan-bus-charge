@@ -407,9 +407,18 @@ function parseApiPayload(payload) {
     }
     const root = payload.response && typeof payload.response === 'object' ? payload.response : payload;
     const header = (root.header && typeof root.header === 'object' && root.header) || {};
-    const body = (root.body && typeof root.body === 'object' && root.body) || {};
-    const resultCode = String(header.resultCode != null ? header.resultCode : '').trim();
-    const resultMsg = String(header.resultMsg != null ? header.resultMsg : '').trim();
+    // data.go.kr 의 dataType=JSON 응답은 header/body 래퍼 없이 items·totalCount 만 평평하게 오거나(response 없이 최상위),
+    // response 안에 body 없이 items·totalCount 만 오는 경우가 있다. 둘 다 본문으로 읽는다.
+    const body =
+      root.body && typeof root.body === 'object'
+        ? root.body
+        : root.items != null || root.totalCount != null
+          ? root
+          : {};
+    const rawCode = header.resultCode != null ? header.resultCode : root.resultCode != null ? root.resultCode : '';
+    const rawMsg = header.resultMsg != null ? header.resultMsg : root.resultMsg != null ? root.resultMsg : '';
+    const resultCode = String(rawCode).trim();
+    const resultMsg = String(rawMsg).trim();
     let rawItems = body.items;
     if (rawItems && typeof rawItems === 'object' && !Array.isArray(rawItems)) rawItems = rawItems.item;
     const items = toArray(rawItems).filter((it) => it && typeof it === 'object');
