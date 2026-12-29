@@ -197,21 +197,26 @@
       flex: none;
       display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       min-height: 44px;
-      padding: 8px 16px;
+      padding: 6px 13px 6px 12px;
       border: 0;
       border-radius: 12px;
       background: var(--accent);
       color: var(--accent-ink);
-      font-size: 15px;
+      font-size: 14px;
       font-weight: 800;
       letter-spacing: -0.2px;
+      line-height: 1.15;
+      white-space: nowrap;
       box-shadow: 0 4px 14px rgba(56, 189, 248, 0.28);
       transition: transform 0.08s, filter 0.12s;
     }
     .refresh-btn:active { transform: scale(0.97); }
     .refresh-btn:disabled { filter: brightness(0.85); }
-    .refresh-btn svg { width: 17px; height: 17px; display: block; }
+    .refresh-btn svg { width: 17px; height: 17px; flex: none; display: block; }
     .refresh-btn.is-loading svg { animation: spin 0.9s linear infinite; }
+    .refresh-text { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; text-align: left; }
+    .refresh-title { font-size: 14px; font-weight: 800; letter-spacing: -0.3px; white-space: nowrap; }
+    .refresh-sub { font-size: 11.5px; font-weight: 700; opacity: 0.82; font-variant-numeric: tabular-nums; white-space: nowrap; }
     @keyframes spin { to { transform: rotate(360deg); } }
 
     /* ── 오류 배너 ──────────────────────────────────────── */
@@ -531,9 +536,12 @@
         </div>
         <div class="summary-bottom">
           <span class="updated-text" id="updatedAt">불러오는 중…</span>
-          <button type="button" class="refresh-btn" id="refreshBtn" aria-label="새로고침">
+          <button type="button" class="refresh-btn" id="refreshBtn" aria-label="자동 새로고침 — 누르면 지금 바로 갱신">
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span>새로고침</span>
+            <span class="refresh-text">
+              <span class="refresh-title">자동 새로고침</span>
+              <span class="refresh-sub" id="refreshSub">60초 후 갱신</span>
+            </span>
           </button>
         </div>
       </section>
@@ -639,6 +647,8 @@
       var els = {};
       var toastTimer = null;
       var autoTimer = null;
+      var autoDeadlineAt = 0;
+      var autoPaused = false;
 
       function byId(id) { return document.getElementById(id); }
 
@@ -974,7 +984,7 @@
         clearChildren(grid);
         var dep = getDepot(state.depotId);
         if (!dep) {
-          setEmpty(state.loading ? '불러오는 중…' : '충전기 정보를 불러오지 못했습니다. 새로고침을 눌러 주세요.');
+          setEmpty(state.loading ? '불러오는 중…' : '충전기 정보를 불러오지 못했습니다. 자동 새로고침을 눌러 주세요.');
           return;
         }
         if (dep.error) {
@@ -990,7 +1000,7 @@
         if (state.filter === 'available') {
           shown = list.filter(function (c) { return c.status === 'available'; });
           if (!shown.length) {
-            setEmpty('지금은 빈 칸이 없습니다. 잠시 후 새로고침해 보세요.');
+            setEmpty('지금은 빈 칸이 없습니다. 잠시 후 자동으로 다시 확인합니다.');
             return;
           }
         }
@@ -1154,6 +1164,35 @@
       function setLoadingUi(flag) {
         els.refreshBtn.classList.toggle('is-loading', !!flag);
         els.refreshBtn.setAttribute('aria-busy', flag ? 'true' : 'false');
+        updateRefreshUi();
+      }
+
+      /* ── 자동 새로고침 카운트다운 ───────────────────────── */
+
+      function autoRemainSeconds() {
+        if (autoPaused || !autoDeadlineAt) return Math.ceil(AUTO_REFRESH_MS / 1000);
+        return Math.max(0, Math.ceil((autoDeadlineAt - Date.now()) / 1000));
+      }
+
+      function updateRefreshUi() {
+        if (!els.refreshSub) return;
+        if (state.loading) {
+          els.refreshSub.textContent = '갱신 중...';
+          els.refreshBtn.setAttribute('aria-label', '자동 새로고침 — 갱신 중');
+        } else if (autoPaused) {
+          els.refreshSub.textContent = '일시정지';
+          els.refreshBtn.setAttribute('aria-label', '자동 새로고침 — 일시정지');
+        } else {
+          var sec = autoRemainSeconds();
+          els.refreshSub.textContent = sec + '초 후 갱신';
+          els.refreshBtn.setAttribute('aria-label', '자동 새로고침 — ' + sec + '초 후 갱신, 누르면 지금 바로 갱신');
+        }
+      }
+
+      function resetAutoDeadline() {
+        if (autoPaused) { updateRefreshUi(); return; }
+        autoDeadlineAt = Date.now() + AUTO_REFRESH_MS;
+        updateRefreshUi();
       }
 
       function load(options) {
@@ -1180,11 +1219,12 @@
             state.lastLoadedAt = Date.now();
           })
           .catch(function () {
-            state.error = '데이터를 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 새로고침을 눌러 주세요.';
+            state.error = '데이터를 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 자동 새로고침을 눌러 주세요.';
           })
           .then(function () {
             state.loading = false;
             setLoadingUi(false);
+            resetAutoDeadline();
             render();
           });
       }
@@ -1223,7 +1263,10 @@
         els.filterAll.addEventListener('click', function () { setFilter('all'); });
         els.filterFree.addEventListener('click', function () { setFilter('available'); });
         els.copyLinkBtn.addEventListener('click', function () { copyCurrentLink(); });
-        els.refreshBtn.addEventListener('click', function () { load({ force: true }); });
+        els.refreshBtn.addEventListener('click', function () {
+          resetAutoDeadline();
+          load({ force: true });
+        });
         els.errorRetry.addEventListener('click', function () { load({ force: true }); });
 
         els.grid.addEventListener('click', function (ev) {
@@ -1244,18 +1287,42 @@
         });
 
         document.addEventListener('visibilitychange', function () {
-          if (document.visibilityState === 'visible' && state.lastLoadedAt && Date.now() - state.lastLoadedAt > AUTO_REFRESH_MS && !state.loading) {
-            load({});
+          if (document.visibilityState === 'hidden') {
+            autoPaused = true;
+            stopAutoRefresh();
+            updateRefreshUi();
+            return;
           }
+          if (autoPaused || (state.lastLoadedAt && Date.now() - state.lastLoadedAt > AUTO_REFRESH_MS)) {
+            startAutoRefresh();
+            if (!state.loading) load({});
+            else updateRefreshUi();
+            return;
+          }
+          updateRefreshUi();
         });
       }
 
+      function stopAutoRefresh() {
+        if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+      }
+
+      function autoTick() {
+        if (document.visibilityState === 'hidden' || autoPaused) return;
+        if (state.loading) { updateRefreshUi(); return; }
+        if (!autoDeadlineAt || Date.now() >= autoDeadlineAt) {
+          autoDeadlineAt = Date.now() + AUTO_REFRESH_MS;
+          load({});
+        }
+        updateRefreshUi();
+      }
+
       function startAutoRefresh() {
-        if (autoTimer) clearInterval(autoTimer);
-        autoTimer = setInterval(function () {
-          if (document.visibilityState === 'hidden') return;
-          if (!state.loading) load({});
-        }, AUTO_REFRESH_MS);
+        stopAutoRefresh();
+        autoPaused = false;
+        autoDeadlineAt = Date.now() + AUTO_REFRESH_MS;
+        autoTimer = setInterval(autoTick, 1000);
+        updateRefreshUi();
       }
 
       function cacheEls() {
@@ -1274,6 +1341,7 @@
           sumTotal: byId('sumTotal'),
           updatedAt: byId('updatedAt'),
           refreshBtn: byId('refreshBtn'),
+          refreshSub: byId('refreshSub'),
           errorBanner: byId('errorBanner'),
           errorText: byId('errorText'),
           errorRetry: byId('errorRetry'),
@@ -1301,7 +1369,12 @@
         bindEvents();
         render();
         load({});
-        startAutoRefresh();
+        if (document.visibilityState === 'hidden') {
+          autoPaused = true;
+          updateRefreshUi();
+        } else {
+          startAutoRefresh();
+        }
       }
 
       window.__ulsanBusCharge = {
