@@ -15,7 +15,7 @@
 | `index.html` | 화면 전체(HTML+CSS+JS 한 파일, 모바일 최우선·다크 테마) |
 | `api/status.js` | Vercel 서버 함수 — 공공데이터를 받아 5개 영업소 상태를 돌려줌 (5분 메모리 캐시, 인증키 숨김) |
 | `manifest.json`, `icon.svg`, `icon-192.png`, `icon-512.png` | "홈 화면에 추가"용 앱 정보와 아이콘 |
-| `vercel.json` | Vercel 배포 설정(캐시 헤더·보안 헤더) |
+| `vercel.json` | Vercel 배포 설정(서울 리전 `icn1`·함수 최대 30초·캐시 헤더·보안 헤더) |
 | `README.md` | 이 안내문 |
 
 > 개인정보(이름·전화번호·계좌 등)는 **한 글자도 들어 있지 않습니다.** 인증키는 코드가 아니라 Vercel 환경변수에만 넣습니다.
@@ -93,11 +93,13 @@ vercel --prod        # 실제 배포
 ### 방어진 · 농소의 statId 는 어떻게 찾나요?
 
 - 5개 영업소 모두 statId 를 기본값으로 넣어 두었습니다. (위 표 — 2026-12-29 `energy.statnorth.kr` 이 공개한 한국환경공단 자료에서 확인)
-- 그래도 자동 탐색을 지원합니다: `getChargerInfo` 를 `zcode=31`(울산) + `busiId=LI`(엘에스이링크) 로 불러 이름(`방어진차고지`/`농소차고지`)과 주소(`문현로 120`/`호계로 80`)가 맞는 충전소를 골라 statId 를 찾습니다. (busiId 로 못 찾으면 울산 전체로 한 번 더 조회)
-- 자동 탐색이 실행되는 경우
-  - `AUTO_DISCOVER_STATID=1` 환경변수를 넣으면 5개 영업소 모두 자동 탐색(결과 24시간 캐시)
-  - 기본 statId 로 받은 충전기가 0개일 때 자동으로 한 번 더 탐색
+- 실시간 조회는 `getChargerInfo` 를 `zcode=31`(울산) 전체로 **한 번** 받아(최대 9,999행/페이지) 서버에서 5개 영업소 `statId` 로 걸러 냅니다. 응답에 다른 충전소가 섞여 있어도 절대 표시하지 않습니다.
+- 기본 statId 로 충전기를 못 찾으면 같은 스냅샷 안에서 이름(`방어진차고지`/`농소차고지`)과 주소(`문현로 120`/`호계로 80`)가 맞는 충전소를 골라 statId 를 자동으로 다시 찾습니다.
+- 자동 탐색이 우선하는 경우
+  - `AUTO_DISCOVER_STATID=1` 환경변수를 넣으면 5개 영업소 모두 기본 statId 보다 이름·주소 매칭을 먼저 시도
   - `STATID_BANGEOJIN`, `STATID_NONGSO` 환경변수로 직접 지정도 가능 (예: `STATID_NONGSO=LI000448`)
+
+> 참고: `getChargerStatus` 는 최근 `period`(1~10)분 사이 상태가 바뀐 충전기만 주는 '변경분'이고 `statId` 요청변수가 없어(2026-12-29 공공데이터포털 상세기능 기준) 영업소 전체 현황에는 쓰지 않습니다. 충전기 상태(`stat`)·상태갱신일시(`statUpdDt`)는 `getChargerInfo` 응답에 함께 들어 있습니다.
 
 ---
 
@@ -108,6 +110,7 @@ vercel --prod        # 실제 배포
   - 영업소 하나: `{ ..., depot: {...} }`
   - 영업소 객체: `{ id, name, short, address, statId, maxKw, total, counts, summary: { available, charging, issue, total }, updatedAt, chargers: [{ no, chgerId, stat, status, label, statusName, powerKw, powerLabel, connector, statUpdatedAt }] }`
 - 캐시: 서버 메모리 5분(300초). `CACHE_TTL_SECONDS` 로 변경 가능(1~3600). 응답 헤더로 CDN 에도 60초 캐시.
+- 데이터 조회: `getChargerInfo`(`zcode=31` 울산, `numOfRows=9999`)를 **요청당 1회** 받아(2만 행 이상이면 최대 3페이지) 5개 영업소를 한꺼번에 분류합니다. 서버 함수는 서울 리전(`icn1`)에서 돌고, 함수 최대 시간은 30초, 업스트림 호출은 7초·전체 조회는 15초 제한을 두어 Vercel 504 대신 항상 JSON 오류(`UPSTREAM_RESULT_30` 등 `detail`)로 응답합니다.
 - 보안: 인증키는 서버에서만 쓰고 응답 본문·오류 메시지에 **원문·인코딩 키·쿼리스트링이 절대 나오지 않도록** 치환합니다. 인증키 없는 요청은 데모로만 응답합니다.
 - 인증키는 Encoding 키(`%2B` 등 포함)든 Decoding 키(`+`, `/`, `=` 포함)든 그대로 넣으면 됩니다.
 
