@@ -49,7 +49,7 @@ const DEPOTS = [
     address: '울산 울주군 청량읍 웅촌로 1263',
     maxKw: 240,
     expected: 21,
-    connectorType: '03',
+    connectorType: '04',
     match: { names: ['율리차고지', '율리'], addr: ['웅촌로 1263'] },
   },
   {
@@ -60,7 +60,7 @@ const DEPOTS = [
     address: '울산 동구 문현로 120',
     maxKw: 240,
     expected: 10,
-    connectorType: '03',
+    connectorType: '04',
     match: { names: ['방어진차고지', '방어진'], addr: ['문현로 120'] },
   },
   {
@@ -71,7 +71,7 @@ const DEPOTS = [
     address: '울산 북구 호계로 80',
     maxKw: 240,
     expected: 8,
-    connectorType: '10',
+    connectorType: '11',
     match: { names: ['농소차고지', '농소'], addr: ['호계로 80'] },
   },
   {
@@ -82,7 +82,7 @@ const DEPOTS = [
     address: '울산 울주군 청량읍 온산로 545',
     maxKw: 400,
     expected: 27,
-    connectorType: '03',
+    connectorType: '04',
     match: { names: ['덕하차고지', '덕하'], addr: ['온산로 545'] },
   },
   {
@@ -93,7 +93,7 @@ const DEPOTS = [
     address: '울산 북구 산업로 768',
     maxKw: 240,
     expected: 49,
-    connectorType: '03',
+    connectorType: '04',
     match: { names: ['명촌차고지', '명촌'], addr: ['산업로 768'] },
   },
 ];
@@ -130,18 +130,22 @@ const STATUS_META = {
 };
 const UNKNOWN_STATUS = { key: 'unknown', label: '미확인', name: '상태미확인', group: 'issue' };
 
-// chgerType 코드 → 커넥터 이름 (공공데이터포털 표준 코드)
+// chgerType 코드 → 커넥터 이름 (한국환경공단 OpenAPI 활용가이드 v1.25 코드표)
+//   01 DC차데모 / 02 AC완속 / 03 DC차데모+AC3상 / 04 DC콤보 / 05 DC차데모+DC콤보
+//   06 DC차데모+AC3상+DC콤보 / 07 AC3상 / 08 DC콤보(완속) / 09 NACS / 10 DC콤보+NACS
+//   11 은 가이드 표에는 없지만 실제 응답(농소차고지 등)에 쓰이는 버스전용 충전기 타입
 const CONNECTOR_TYPES = {
   '01': 'DC차데모',
-  '02': 'AC차데모',
-  '03': 'DC콤보',
-  '04': 'AC3상',
-  '05': 'DC차데모+AC3상',
-  '06': 'DC콤보+AC3상',
-  '07': 'DC콤보(완속)',
-  '08': 'NACS',
-  '09': 'DC콤보2',
-  '10': 'DC콤보2(버스전용)',
+  '02': 'AC완속',
+  '03': 'DC차데모+AC3상',
+  '04': 'DC콤보',
+  '05': 'DC차데모+DC콤보',
+  '06': 'DC차데모+AC3상+DC콤보',
+  '07': 'AC3상',
+  '08': 'DC콤보(완속)',
+  '09': 'NACS',
+  '10': 'DC콤보+NACS',
+  '11': '버스전용',
 };
 
 // ---------------------------------------------------------------------------
