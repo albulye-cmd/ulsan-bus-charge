@@ -730,13 +730,15 @@ async function fetchUlsanSnapshot(key) {
   let items = first.items.slice();
   const total = Math.max(Number(first.totalCount) || 0, items.length);
   const pageCount = Math.min(INFO_MAX_PAGES, Math.max(1, Math.ceil(total / INFO_PAGE_SIZE)));
+  let pages = 1;
   if (pageCount > 1) {
     const pending = [];
     for (let p = 2; p <= pageCount; p++) pending.push(fetchApi(API_PATH_INFO, pageParams(p), key));
     const rest = await Promise.all(pending);
     for (const r of rest) items = items.concat(r.items);
+    pages = pageCount;
   }
-  return items;
+  return { items, totalCount: total, pages };
 }
 
 function groupByStatId(items) {
@@ -764,13 +766,15 @@ function buildDepotFromList(depot, list, statId, via, nowMs) {
 
 /**
  * 울산 스냅샷을 한 번 받아 5개 영업소를 모두 만든다.
- * 반환: { [depotId]: { depot } | { error: UpstreamError } }
+ * 반환: { depots: { [depotId]: { depot } | { error: UpstreamError } }, diagnostics }
  */
 async function buildAllDepotsFromSnapshot(key, nowMs) {
-  const items = await fetchUlsanSnapshot(key);
+  const snap = await fetchUlsanSnapshot(key);
+  const items = snap.items;
   const byStat = groupByStatId(items);
   const forceDiscover = String(process.env.AUTO_DISCOVER_STATID || '') === '1';
   const out = {};
+  const statIdHit = {};
 
   for (const depot of DEPOTS) {
     const override = envStatId(depot);
@@ -802,13 +806,35 @@ async function buildAllDepotsFromSnapshot(key, nowMs) {
     };
 
     const ok = forceDiscover ? tryMatch() || tryConfig() : tryConfig() || tryMatch();
+    statIdHit[depot.id] = !!byStat.get(configStatId);
     if (!ok) {
       out[depot.id] = { error: new UpstreamError('STATION_NOT_FOUND', 0) };
       continue;
     }
     out[depot.id] = { depot: buildDepotFromList(depot, list, statId, via, nowMs) };
   }
-  return out;
+
+  // 공개 데이터 요약만 담는다(이름·주소·statId — 개인정보 없음). 전 영업소 실패 시 원인 파악용.
+  const sampleStations = [];
+  for (const [sid, list] of byStat) {
+    if (sampleStations.length >= 5) break;
+    const firstItem = list[0] || {};
+    sampleStations.push({
+      statId: sid,
+      statNm: clampText(firstItem.statNm || '', 40),
+      addr: clampText(firstItem.addr || '', 50),
+      chargers: list.length,
+    });
+  }
+  const diagnostics = {
+    totalCount: snap.totalCount,
+    itemsFetched: items.length,
+    pages: snap.pages,
+    distinctStations: byStat.size,
+    statIdHit,
+    sampleStations,
+  };
+  return { depots: out, diagnostics };
 }
 
 // ---------------------------------------------------------------------------
@@ -944,10 +970,13 @@ async function handler(req, res) {
 
   // 2) 캐시에 없는 영업소가 있으면 울산 스냅샷을 한 번만 받아 5개 영업소를 동시에 분류한다.
   let snapshotBuilt = null;
+  let snapshotDiagnostics = null;
   let snapshotError = null;
   if (missing.length) {
     try {
-      snapshotBuilt = await withBudget(buildAllDepotsFromSnapshot(key, nowMs), LIVE_BUDGET_MS);
+      const snap = await withBudget(buildAllDepotsFromSnapshot(key, nowMs), LIVE_BUDGET_MS);
+      snapshotBuilt = snap.depots;
+      snapshotDiagnostics = snap.diagnostics;
       for (const d of DEPOTS) {
         const r = snapshotBuilt[d.id];
         if (r && r.depot) statusCache.set(`status:${d.id}`, { at: nowMs, depot: r.depot, via: r.depot.statIdVia });
@@ -1009,6 +1038,7 @@ async function handler(req, res) {
           message: '공공데이터포털 응답을 받지 못했습니다. 잠시 후 새로고침해 주세요.',
         },
         depots: depotsOut,
+        diagnostics: snapshotDiagnostics || (snapshotError ? { error: snapshotError.code } : null),
       },
       headOnly
     );
