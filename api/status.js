@@ -1,0 +1,973 @@
+'use strict';
+
+/**
+ * 울산시내버스전기충전현황 — Vercel Serverless Function
+ *
+ * GET /api/status?depot=all            → 5개 영업소 전체
+ * GET /api/status?depot=myeongchon     → 특정 영업소 (yulli|bangeojin|nongso|deokha|myeongchon)
+ *
+ * 데이터 출처: 한국환경공단_전기자동차 충전소 정보 (공공데이터포털, 무료)
+ *   - getChargerStatus : 충전기별 실시간 상태 (10분 주기 갱신, 무료 일일 한도 1,000회)
+ *   - getChargerInfo   : 충전소 기본 정보 (방어진·농소 statId 자동 탐색용)
+ *
+ * 환경변수
+ *   DATA_GO_KR_KEY        공공데이터포털 일반 인증키 (Encoding/Decoding 키 모두 지원)
+ *   CACHE_TTL_SECONDS     서버 메모리 캐시 시간 (기본 300초 = 5분)
+ *   STATID_<영업소ID>     statId 수동 지정 (예: STATID_BANGEOJIN=LI000339)
+ *   AUTO_DISCOVER_STATID  '1' 이면 getChargerInfo 로 5개 영업소 statId 를 매번(24시간 캐시) 자동 탐색
+ *
+ * 보안: 응답(본문·헤더)에 인증키 원문, 인코딩 키, 쿼리스트링, 업스트림 오류 원문을 절대 담지 않는다.
+ */
+
+const API_BASE = 'https://apis.data.go.kr/B552584/EvCharger';
+const API_PATH_STATUS = 'getChargerStatus';
+const API_PATH_INFO = 'getChargerInfo';
+const TITLE = '울산시내버스전기충전현황';
+const SOURCE = '한국환경공단 전기자동차 충전소 정보 (공공데이터포털)';
+const DEFAULT_CACHE_TTL_SECONDS = 300;
+const MAX_CACHE_TTL_SECONDS = 3600;
+const DISCOVERY_TTL_MS = 24 * 60 * 60 * 1000;
+const UPSTREAM_TIMEOUT_MS = 8000;
+const ULSAN_ZCODE = '31';
+const BUSI_ID_LS = 'LI'; // 엘에스이링크(주) — statId 접두어 LI
+
+// ---------------------------------------------------------------------------
+// 5개 영업소 설정
+//   statId: 2026-12-29 energy.statnorth.kr (한국환경공단 공공데이터 재노출) 에서 확인한 값.
+//           값을 비우거나 AUTO_DISCOVER_STATID=1 로 두면 getChargerInfo 자동 탐색을 사용한다.
+//   match : 자동 탐색 시 이름/주소로 충전소를 찾는 기준.
+// ---------------------------------------------------------------------------
+const DEPOTS = [
+  {
+    id: 'yulli',
+    name: '율리차고지',
+    short: '율리',
+    statId: 'LI000115',
+    address: '울산 울주군 청량읍 웅촌로 1263',
+    maxKw: 240,
+    expected: 21,
+    connectorType: '03',
+    match: { names: ['율리차고지', '율리'], addr: ['웅촌로 1263'] },
+  },
+  {
+    id: 'bangeojin',
+    name: '방어진차고지',
+    short: '방어진',
+    statId: 'LI000339',
+    address: '울산 동구 문현로 120',
+    maxKw: 240,
+    expected: 10,
+    connectorType: '03',
+    match: { names: ['방어진차고지', '방어진'], addr: ['문현로 120'] },
+  },
+  {
+    id: 'nongso',
+    name: '농소차고지',
+    short: '농소',
+    statId: 'LI000448',
+    address: '울산 북구 호계로 80',
+    maxKw: 240,
+    expected: 8,
+    connectorType: '10',
+    match: { names: ['농소차고지', '농소'], addr: ['호계로 80'] },
+  },
+  {
+    id: 'deokha',
+    name: '덕하차고지',
+    short: '덕하',
+    statId: 'LI000113',
+    address: '울산 울주군 청량읍 온산로 545',
+    maxKw: 400,
+    expected: 27,
+    connectorType: '03',
+    match: { names: ['덕하차고지', '덕하'], addr: ['온산로 545'] },
+  },
+  {
+    id: 'myeongchon',
+    name: '명촌차고지',
+    short: '명촌',
+    statId: 'LI000240',
+    address: '울산 북구 산업로 768',
+    maxKw: 240,
+    expected: 49,
+    connectorType: '03',
+    match: { names: ['명촌차고지', '명촌'], addr: ['산업로 768'] },
+  },
+];
+
+const DEPOT_ALIASES = {
+  all: 'all',
+  전체: 'all',
+  yulli: 'yulli',
+  율리: 'yulli',
+  율리차고지: 'yulli',
+  bangeojin: 'bangeojin',
+  방어진: 'bangeojin',
+  방어진차고지: 'bangeojin',
+  nongso: 'nongso',
+  농소: 'nongso',
+  농소차고지: 'nongso',
+  deokha: 'deokha',
+  덕하: 'deokha',
+  덕하차고지: 'deokha',
+  myeongchon: 'myeongchon',
+  명촌: 'myeongchon',
+  명촌차고지: 'myeongchon',
+};
+
+// 공공데이터포털 stat 코드
+//   1 통신이상 / 2 충전대기 / 3 충전중 / 4 운영중지 / 5 점검중 / 9 상태미확인
+const STATUS_META = {
+  '1': { key: 'fault', label: '이상', name: '통신이상', group: 'issue' },
+  '2': { key: 'available', label: '가능', name: '충전대기', group: 'free' },
+  '3': { key: 'charging', label: '충전중', name: '충전중', group: 'busy' },
+  '4': { key: 'stopped', label: '중지', name: '운영중지', group: 'issue' },
+  '5': { key: 'maintenance', label: '점검', name: '점검중', group: 'issue' },
+  '9': { key: 'unknown', label: '미확인', name: '상태미확인', group: 'issue' },
+};
+const UNKNOWN_STATUS = { key: 'unknown', label: '미확인', name: '상태미확인', group: 'issue' };
+
+// chgerType 코드 → 커넥터 이름 (공공데이터포털 표준 코드)
+const CONNECTOR_TYPES = {
+  '01': 'DC차데모',
+  '02': 'AC차데모',
+  '03': 'DC콤보',
+  '04': 'AC3상',
+  '05': 'DC차데모+AC3상',
+  '06': 'DC콤보+AC3상',
+  '07': 'DC콤보(완속)',
+  '08': 'NACS',
+  '09': 'DC콤보2',
+  '10': 'DC콤보2(버스전용)',
+};
+
+// ---------------------------------------------------------------------------
+// 데모(미리보기) 스냅샷 — DATA_GO_KR_KEY 가 없을 때 반환
+//   요약 수치는 2026-12-29 15:12~15:21 energy.statnorth.kr 에서 확인된 실측값:
+//     율리 6/21(통신이상 1, 미확인 2) · 방어진 6/10 · 농소 5/8 · 덕하 10/27(통신이상 6) · 명촌 25/49(미확인 4)
+//   기기 번호별 상태는 같은 날 15:39~15:41 스탯노스 충전기 표를 바탕으로 위 요약 수치에 맞춘
+//   "예시" 재구성이다. 실시간 데이터가 아니므로 UI 에 미리보기 배지를 반드시 표시한다.
+//   형식: "번호 출력kW stat 상태변경시각(HHMM 또는 MMDDHHMM)"
+// ---------------------------------------------------------------------------
+const DEMO_RAW = {
+  yulli: `
+01 240 3 1541
+02 240 3 1300
+03 240 3 1351
+04 240 2 1541
+05 240 3 1535
+06 240 3 1336
+07 240 3 1541
+08 240 2 1540
+09 240 3 1536
+10 240 3 1403
+11 240 3 1533
+12 240 3 1538
+13 240 2 1443
+14 240 1 0910
+15 240 2 1433
+16 240 9 12282238
+17 240 9 12282238
+18 240 3 1432
+19 240 2 1538
+20 240 2 1521
+21 240 3 1351`,
+  bangeojin: `
+01 240 3 1518
+02 240 3 1537
+03 240 3 1458
+04 240 2 1520
+05 150 2 1445
+06 150 3 1539
+07 150 2 1345
+08 150 2 1255
+09 150 2 0608
+10 150 2 1110`,
+  nongso: `
+01 240 2 1536
+02 240 2 1521
+03 240 3 1520
+04 240 2 1457
+05 240 2 1536
+06 240 3 1530
+07 240 3 1405
+08 240 2 1440`,
+  deokha: `
+01 240 3 1539
+02 240 3 1514
+03 240 3 1517
+04 240 2 1349
+05 240 3 1433
+06 240 2 1102
+07 240 2 1433
+08 240 2 1156
+09 240 3 1520
+10 240 2 1410
+11 240 3 1444
+12 240 2 1443
+13 400 2 1533
+14 400 3 1537
+15 350 3 1452
+16 240 3 1541
+17 240 3 1440
+18 240 2 1515
+19 240 3 1539
+20 240 1 0909
+21 240 1 0929
+22 240 1 0930
+23 240 2 0909
+24 240 1 0910
+25 240 2 0931
+26 240 1 1351
+27 240 1 1351`,
+  myeongchon: `
+01 240 2 1407
+02 240 3 1024
+03 240 9 12282238
+04 240 2 1241
+05 240 2 1512
+06 240 3 1433
+07 240 3 1455
+08 240 2 1333
+09 240 2 1333
+10 240 2 1442
+11 240 2 1312
+12 240 2 1316
+13 240 3 1458
+14 240 2 1238
+15 240 3 1355
+16 240 3 1405
+17 240 2 1255
+18 240 3 1539
+19 240 2 1334
+20 240 2 1536
+21 240 3 1536
+22 240 3 1329
+23 240 3 1538
+24 240 9 12282238
+25 240 2 1444
+26 120 2 0931
+27 120 2 0913
+28 120 2 1037
+29 120 2 1447
+30 120 2 0449
+31 120 3 1135
+32 120 9 12282238
+33 120 9 12282238
+34 120 3 1015
+35 120 2 0902
+36 120 3 1007
+37 120 3 0842
+38 120 3 0842
+39 120 3 0955
+40 120 2 0838
+41 120 3 0840
+42 120 2 0640
+43 120 2 0527
+44 120 3 0921
+45 120 3 0934
+46 120 2 0918
+47 120 3 0948
+48 120 2 1352
+49 120 2 1052`,
+};
+
+const DEMO_DATE = '2026-12-29';
+const DEMO_SNAPSHOT_AT = '2026-12-29T15:21:00+09:00';
+const DEMO_NOTICE =
+  '미리보기(데모) 데이터입니다. 2026-12-29 15:12~15:21 실제 확인한 영업소별 요약 수치에 맞춘 예시이며 실시간 상태가 아닙니다.';
+
+// ---------------------------------------------------------------------------
+// 상태 (서버 인스턴스 메모리)
+// ---------------------------------------------------------------------------
+let cacheTtlMs = readCacheTtlFromEnv();
+let nowFn = () => Date.now();
+const statusCache = new Map(); // statId → { at, depot }
+const discoveryCache = new Map(); // depotId → { at, statId, statNm, addr }
+
+function readCacheTtlFromEnv() {
+  const raw = Number(process.env.CACHE_TTL_SECONDS);
+  const sec = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_CACHE_TTL_SECONDS;
+  return Math.min(Math.max(sec, 1), MAX_CACHE_TTL_SECONDS) * 1000;
+}
+
+class UpstreamError extends Error {
+  constructor(code, httpStatus) {
+    super(code);
+    this.name = 'UpstreamError';
+    this.code = code;
+    this.httpStatus = httpStatus || 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 유틸
+// ---------------------------------------------------------------------------
+function pad2(v) {
+  const s = String(v == null ? '' : v).trim();
+  return /^\d+$/.test(s) ? s.padStart(2, '0') : s;
+}
+
+function toArray(v) {
+  if (Array.isArray(v)) return v;
+  if (v == null || v === '') return [];
+  return [v];
+}
+
+function toPower(v) {
+  if (v == null || v === '') return null;
+  const n = Number(String(v).replace(/[^\d.]/g, ''));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.round(n * 10) / 10;
+}
+
+function toIsoKst(raw) {
+  const d = String(raw == null ? '' : raw).replace(/\D/g, '');
+  if (d.length < 12) return null;
+  const y = d.slice(0, 4);
+  const mo = d.slice(4, 6);
+  const da = d.slice(6, 8);
+  const hh = d.slice(8, 10);
+  const mi = d.slice(10, 12);
+  const ss = d.slice(12, 14) || '00';
+  if (mo === '00' || da === '00' || Number(hh) > 23 || Number(mi) > 59) return null;
+  return `${y}-${mo}-${da}T${hh}:${mi}:${ss}+09:00`;
+}
+
+function decodeXml(s) {
+  return String(s == null ? '' : s)
+    .replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, '$1')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&amp;/g, '&')
+    .trim();
+}
+
+function normalizeText(s) {
+  return String(s == null ? '' : s)
+    .toUpperCase()
+    .replace(/\(주\)|주식회사/g, '')
+    .replace(/[\s()\[\]{}\-_/.,·]/g, '');
+}
+
+function clampText(v, max) {
+  const s = String(v == null ? '' : v);
+  return s.length > max ? s.slice(0, max) : s;
+}
+
+function sanitizeMessage(text, key) {
+  let out = String(text == null ? '' : text);
+  const secrets = new Set();
+  if (key) {
+    secrets.add(key);
+    try {
+      secrets.add(encodeURIComponent(key));
+    } catch (_) {
+      /* noop */
+    }
+  }
+  for (const s of secrets) {
+    if (s && s.length >= 4) out = out.split(s).join('[REDACTED]');
+  }
+  out = out.replace(/serviceKey\s*=\s*[^&\s"']+/gi, 'serviceKey=[REDACTED]');
+  out = out.replace(/https?:\/\/[^\s"']+/gi, '[URL]');
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// API 응답 파싱 (JSON·XML 모두 지원)
+// ---------------------------------------------------------------------------
+function emptyParsed() {
+  return { resultCode: '', resultMsg: '', items: [], totalCount: 0 };
+}
+
+function parseApiPayload(payload) {
+  if (payload == null) return emptyParsed();
+
+  if (typeof payload === 'object') {
+    const root = payload.response && typeof payload.response === 'object' ? payload.response : payload;
+    const header = (root.header && typeof root.header === 'object' && root.header) || {};
+    const body = (root.body && typeof root.body === 'object' && root.body) || {};
+    const resultCode = String(header.resultCode != null ? header.resultCode : '').trim();
+    const resultMsg = String(header.resultMsg != null ? header.resultMsg : '').trim();
+    let rawItems = body.items;
+    if (rawItems && typeof rawItems === 'object' && !Array.isArray(rawItems)) rawItems = rawItems.item;
+    const items = toArray(rawItems).filter((it) => it && typeof it === 'object');
+    const totalCount = Number(body.totalCount) || items.length;
+    // 최상위가 곧 item 배열인 단순 JSON 형식도 허용
+    if (!root.header && !root.body && Array.isArray(payload)) {
+      return { resultCode: '00', resultMsg: '', items: payload, totalCount: payload.length };
+    }
+    return { resultCode, resultMsg, items, totalCount };
+  }
+
+  const xml = String(payload);
+  const readTag = (tag) => {
+    const m = xml.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`));
+    return m ? decodeXml(m[1]) : '';
+  };
+  const resultCode = readTag('resultCode');
+  const resultMsg = readTag('resultMsg') || readTag('returnAuthMsg');
+  const totalCount = Number(readTag('totalCount')) || 0;
+  const items = [];
+  const blocks = xml.match(/<item>([\s\S]*?)<\/item>/g) || [];
+  for (const block of blocks) {
+    const inner = block.replace(/^<item>/, '').replace(/<\/item>$/, '');
+    const obj = {};
+    const re = /<([A-Za-z0-9_]+)>([\s\S]*?)<\/\1>/g;
+    let m;
+    while ((m = re.exec(inner)) !== null) {
+      obj[m[1]] = decodeXml(m[2]);
+    }
+    if (Object.keys(obj).length) items.push(obj);
+    // 중첩 태그가 없는 자기완결 항목(<item />)은 무시
+  }
+  return { resultCode, resultMsg, items, totalCount: totalCount || items.length };
+}
+
+function normalizeCharger(it) {
+  const rawId = it.chgerId != null ? String(it.chgerId).trim() : '';
+  const stat = String(it.stat != null ? it.stat : '').trim();
+  const meta = STATUS_META[stat] || UNKNOWN_STATUS;
+  const powerKw = toPower(it.output);
+  const ctRaw = String(it.chgerType != null ? it.chgerType : '').trim();
+  const ct = /^\d+$/.test(ctRaw) ? ctRaw.padStart(2, '0') : ctRaw;
+  return {
+    no: pad2(rawId),
+    chgerId: rawId,
+    stat: STATUS_META[stat] ? stat : '9',
+    status: meta.key,
+    label: meta.label,
+    statusName: meta.name,
+    powerKw,
+    powerLabel: powerKw != null ? `${powerKw}kW` : '출력 정보 없음',
+    connectorType: ct,
+    connector: CONNECTOR_TYPES[ct] || (ct ? `커넥터 ${ct}` : '커넥터 정보 없음'),
+    statUpdatedAt: toIsoKst(it.statUpdDt),
+  };
+}
+
+function chargerSort(a, b) {
+  const na = Number(a.chgerId);
+  const nb = Number(b.chgerId);
+  if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+  if (Number.isFinite(na) && !Number.isFinite(nb)) return -1;
+  if (!Number.isFinite(na) && Number.isFinite(nb)) return 1;
+  return String(a.chgerId).localeCompare(String(b.chgerId));
+}
+
+function dedupeChargers(list) {
+  const map = new Map();
+  for (const c of list) {
+    const key = c.chgerId || c.no;
+    if (!key) continue;
+    map.set(key, c);
+  }
+  return [...map.values()];
+}
+
+function buildDepot(depot, chargers, extra) {
+  const sorted = dedupeChargers(chargers).sort(chargerSort);
+  const counts = { available: 0, charging: 0, fault: 0, stopped: 0, maintenance: 0, unknown: 0 };
+  let updatedAt = null;
+  for (const c of sorted) {
+    if (Object.prototype.hasOwnProperty.call(counts, c.status)) counts[c.status] += 1;
+    else counts.unknown += 1;
+    if (c.statUpdatedAt && (!updatedAt || c.statUpdatedAt > updatedAt)) updatedAt = c.statUpdatedAt;
+  }
+  const issue = counts.fault + counts.stopped + counts.maintenance + counts.unknown;
+  const out = {
+    id: depot.id,
+    name: depot.name,
+    short: depot.short,
+    address: depot.address,
+    statId: (extra && extra.statId) || depot.statId || null,
+    maxKw: depot.maxKw,
+    total: sorted.length,
+    counts: Object.assign({}, counts, { issue }),
+    summary: {
+      available: counts.available,
+      charging: counts.charging,
+      issue,
+      total: sorted.length,
+    },
+    updatedAt: updatedAt || (extra && extra.snapshotAt) || null,
+    chargers: sorted,
+  };
+  if (extra) {
+    for (const k of Object.keys(extra)) {
+      if (k === 'statId') continue;
+      if (out[k] === undefined) out[k] = extra[k];
+    }
+  }
+  return out;
+}
+
+function demoTimeToIso(token) {
+  const t = String(token || '').trim();
+  if (/^\d{8}$/.test(t)) {
+    const mo = t.slice(0, 2);
+    const da = t.slice(2, 4);
+    const hh = t.slice(4, 6);
+    const mi = t.slice(6, 8);
+    return `2026-${mo}-${da}T${hh}:${mi}:00+09:00`;
+  }
+  if (/^\d{4}$/.test(t)) {
+    return `${DEMO_DATE}T${t.slice(0, 2)}:${t.slice(2, 4)}:00+09:00`;
+  }
+  return null;
+}
+
+function buildDemoDepot(depot) {
+  const raw = DEMO_RAW[depot.id] || '';
+  const chargers = raw
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const parts = line.split(/\s+/);
+      const [no, power, stat, time] = parts;
+      const meta = STATUS_META[stat] || UNKNOWN_STATUS;
+      const powerKw = toPower(power);
+      return {
+        no: pad2(no),
+        chgerId: String(no),
+        stat: STATUS_META[stat] ? stat : '9',
+        status: meta.key,
+        label: meta.label,
+        statusName: meta.name,
+        powerKw,
+        powerLabel: powerKw != null ? `${powerKw}kW` : '출력 정보 없음',
+        connectorType: depot.connectorType,
+        connector: CONNECTOR_TYPES[depot.connectorType] || 'DC콤보',
+        statUpdatedAt: demoTimeToIso(time),
+      };
+    });
+  return buildDepot(depot, chargers, {
+    statId: depot.statId,
+    statIdVia: 'demo',
+    cached: false,
+    demo: true,
+    snapshotAt: DEMO_SNAPSHOT_AT,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 업스트림 호출 (인증키는 이 함수 밖으로 절대 나가지 않는다)
+// ---------------------------------------------------------------------------
+function encodeServiceKey(key) {
+  const k = String(key || '').trim();
+  if (!k) return '';
+  // 이미 URL 인코딩된 키(%2B, %2F, %3D …)는 그대로 사용, Decoding 키는 인코딩해서 사용
+  if (/%[0-9A-Fa-f]{2}/.test(k)) return k;
+  return encodeURIComponent(k);
+}
+
+function buildServiceUrl(path, params, key) {
+  const encodedKey = encodeServiceKey(key);
+  const qs = Object.keys(params)
+    .filter((k) => params[k] !== undefined && params[k] !== null && params[k] !== '')
+    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`)
+    .join('&');
+  return `${API_BASE}/${path}?serviceKey=${encodedKey}${qs ? '&' + qs : ''}`;
+}
+
+async function fetchApi(path, params, key) {
+  const url = buildServiceUrl(path, params, key);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+  let resp;
+  try {
+    resp = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json, application/xml;q=0.9, */*;q=0.5' },
+      signal: controller.signal,
+    });
+  } catch (_err) {
+    clearTimeout(timer);
+    throw new UpstreamError('UPSTREAM_NETWORK', 0);
+  }
+  clearTimeout(timer);
+
+  if (!resp || !resp.ok) {
+    throw new UpstreamError('UPSTREAM_HTTP', resp ? resp.status : 0);
+  }
+
+  let text;
+  try {
+    text = await resp.text();
+  } catch (_err) {
+    throw new UpstreamError('UPSTREAM_READ', 0);
+  }
+
+  const trimmed = String(text || '').trim();
+  let payload = trimmed;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      payload = JSON.parse(trimmed);
+    } catch (_err) {
+      throw new UpstreamError('UPSTREAM_FORMAT', 0);
+    }
+  }
+
+  const parsed = parseApiPayload(payload);
+  const code = String(parsed.resultCode || '').trim();
+  if (code && !['00', '0', '0000'].includes(code)) {
+    const safeCode = code.replace(/[^0-9A-Za-z_-]/g, '').slice(0, 12) || 'ERROR';
+    throw new UpstreamError(`UPSTREAM_RESULT_${safeCode}`, 0);
+  }
+  return parsed;
+}
+
+// ---------------------------------------------------------------------------
+// 방어진·농소 statId 자동 탐색 (getChargerInfo, zcode=31 울산 + busiId=LI 엘에스이링크)
+// ---------------------------------------------------------------------------
+function scoreStation(item, depot) {
+  const name = normalizeText(item.statNm);
+  const addr = normalizeText(item.addr);
+  let score = 0;
+  for (const n of depot.match.names) {
+    if (name.includes(normalizeText(n))) score += 10;
+  }
+  for (const a of depot.match.addr) {
+    if (addr.includes(normalizeText(a))) score += 12;
+  }
+  if (name.includes('차고지')) score += 1;
+  return score;
+}
+
+function pickStation(items, depot) {
+  const best = new Map();
+  for (const it of items) {
+    const statId = String(it && it.statId != null ? it.statId : '').trim();
+    if (!statId) continue;
+    const score = scoreStation(it, depot);
+    if (score <= 0) continue;
+    const prev = best.get(statId);
+    if (!prev || score > prev.score) {
+      best.set(statId, {
+        statId,
+        statNm: clampText(it.statNm || '', 80),
+        addr: clampText(it.addr || '', 120),
+        score,
+      });
+    }
+  }
+  const sorted = [...best.values()].sort((a, b) => b.score - a.score || a.statId.localeCompare(b.statId));
+  return sorted[0] || null;
+}
+
+async function discoverStatId(depot, key) {
+  const base = { pageNo: 1, numOfRows: 999, zcode: ULSAN_ZCODE, dataType: 'JSON' };
+  let parsed = await fetchApi(API_PATH_INFO, Object.assign({ busiId: BUSI_ID_LS }, base), key);
+  let found = pickStation(parsed.items, depot);
+  if (!found) {
+    // busiId 필터가 걸러내는 경우가 있어 울산 전체(zcode=31)로 한 번 더 찾는다.
+    parsed = await fetchApi(API_PATH_INFO, base, key);
+    found = pickStation(parsed.items, depot);
+  }
+  if (!found) throw new UpstreamError('DISCOVERY_NOT_FOUND', 0);
+  return found;
+}
+
+function envStatId(depot) {
+  const k = `STATID_${depot.id.toUpperCase()}`;
+  const v = process.env[k];
+  return v && String(v).trim() ? String(v).trim() : '';
+}
+
+async function resolveStatId(depot, key, nowMs) {
+  const override = envStatId(depot);
+  if (override) return { statId: override, via: 'env' };
+
+  const forceDiscover = String(process.env.AUTO_DISCOVER_STATID || '') === '1';
+  if (depot.statId && !forceDiscover) return { statId: depot.statId, via: 'config' };
+
+  const cached = discoveryCache.get(depot.id);
+  if (cached && nowMs - cached.at < DISCOVERY_TTL_MS) {
+    return { statId: cached.statId, statNm: cached.statNm, addr: cached.addr, via: 'discovered-cache' };
+  }
+  const found = await discoverStatId(depot, key);
+  discoveryCache.set(depot.id, {
+    at: nowMs,
+    statId: found.statId,
+    statNm: found.statNm,
+    addr: found.addr,
+  });
+  return { statId: found.statId, statNm: found.statNm, addr: found.addr, via: 'discovered' };
+}
+
+// ---------------------------------------------------------------------------
+// 영업소별 실시간 조회 + 서버 메모리 캐시 (기본 5분)
+// ---------------------------------------------------------------------------
+async function getDepotLive(depot, key, nowMs) {
+  const resolved = await resolveStatId(depot, key, nowMs);
+  let statId = resolved.statId;
+  let via = resolved.via;
+
+  const cacheKey = `status:${statId}`;
+  const hit = statusCache.get(cacheKey);
+  if (hit && nowMs - hit.at < cacheTtlMs) {
+    const cloned = structuredClone(hit.depot);
+    cloned.cached = true;
+    cloned.cacheAgeSeconds = Math.max(0, Math.round((nowMs - hit.at) / 1000));
+    cloned.statIdVia = hit.via;
+    return cloned;
+  }
+
+  let parsed = await fetchApi(
+    API_PATH_STATUS,
+    { pageNo: 1, numOfRows: 100, statId, dataType: 'JSON' },
+    key
+  );
+  let items = parsed.items;
+
+  // 설정된 statId 로 아무 충전기도 안 나오면 getChargerInfo 로 자동 탐색해 한 번 더 시도
+  if (!items.length && via === 'config') {
+    try {
+      const found = await discoverStatId(depot, key);
+      if (found && found.statId && found.statId !== statId) {
+        const retry = await fetchApi(
+          API_PATH_STATUS,
+          { pageNo: 1, numOfRows: 100, statId: found.statId, dataType: 'JSON' },
+          key
+        );
+        if (retry.items.length) {
+          discoveryCache.set(depot.id, { at: nowMs, statId: found.statId, statNm: found.statNm, addr: found.addr });
+          statId = found.statId;
+          via = 'discovered';
+          parsed = retry;
+          items = retry.items;
+        }
+      }
+    } catch (_err) {
+      // 자동 탐색 실패는 치명적이지 않다 — 원래 statId 결과(빈 목록)를 그대로 사용
+    }
+  }
+
+  const chargers = dedupeChargers(toArray(items).map(normalizeCharger)).sort(chargerSort);
+  const built = buildDepot(depot, chargers, {
+    statId,
+    statIdVia: via,
+    cached: false,
+    cacheAgeSeconds: 0,
+    fetchedAt: new Date(nowMs).toISOString(),
+  });
+
+  if (chargers.length > 0) {
+    statusCache.set(cacheKey, { at: nowMs, depot: built, via });
+  }
+  return built;
+}
+
+// ---------------------------------------------------------------------------
+// 요청 처리
+// ---------------------------------------------------------------------------
+function resolveDepotParam(raw) {
+  if (raw == null || String(raw).trim() === '') return { type: 'all' };
+  const decoded = (() => {
+    try {
+      return decodeURIComponent(String(raw));
+    } catch (_e) {
+      return String(raw);
+    }
+  })()
+    .trim()
+    .toLowerCase();
+  const mapped = DEPOT_ALIASES[decoded] || DEPOT_ALIASES[String(raw).trim()];
+  if (!mapped) return { type: 'invalid' };
+  if (mapped === 'all') return { type: 'all' };
+  return { type: 'one', depotId: mapped };
+}
+
+function setCommonHeaders(res, status) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=60, stale-while-revalidate=240');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+}
+
+function sendJson(res, status, body, headOnly) {
+  setCommonHeaders(res, status);
+  const text = JSON.stringify(body);
+  res.end(headOnly ? undefined : text);
+}
+
+async function handler(req, res) {
+  const method = String((req && req.method) || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    sendJson(res, 405, {
+      ok: false,
+      mode: 'error',
+      error: { code: 'METHOD_NOT_ALLOWED', message: 'GET 요청만 지원합니다.' },
+    });
+    return;
+  }
+
+  let url;
+  try {
+    url = new URL((req && req.url) || '/api/status', 'http://localhost');
+  } catch (_e) {
+    url = new URL('http://localhost/api/status');
+  }
+
+  const depotParam = resolveDepotParam(url.searchParams.get('depot'));
+  if (depotParam.type === 'invalid') {
+    sendJson(res, 400, {
+      ok: false,
+      mode: 'error',
+      error: {
+        code: 'INVALID_DEPOT',
+        message: '영업소를 찾을 수 없습니다. depot=all|yulli|bangeojin|nongso|deokha|myeongchon 중 하나를 사용하세요.',
+      },
+    });
+    return;
+  }
+
+  const nowMs = nowFn();
+  const generatedAt = new Date(nowMs).toISOString();
+  const key = String(process.env.DATA_GO_KR_KEY || '').trim();
+  const targets =
+    depotParam.type === 'one' ? DEPOTS.filter((d) => d.id === depotParam.depotId) : DEPOTS;
+
+  const headOnly = method === 'HEAD';
+
+  // ── 데모 모드: 인증키 없음 ──────────────────────────────────────────────
+  if (!key) {
+    const depotsOut = {};
+    for (const d of targets) depotsOut[d.id] = buildDemoDepot(d);
+    const body = {
+      ok: true,
+      mode: 'demo',
+      title: TITLE,
+      generatedAt,
+      source: SOURCE,
+      cacheTtlSeconds: Math.round(cacheTtlMs / 1000),
+      demoNotice: DEMO_NOTICE,
+      snapshotAt: DEMO_SNAPSHOT_AT,
+    };
+    if (depotParam.type === 'one') body.depot = depotsOut[targets[0].id];
+    else body.depots = depotsOut;
+    sendJson(res, 200, body, headOnly);
+    return;
+  }
+
+  // ── 실시간 모드 ─────────────────────────────────────────────────────────
+  const depotsOut = {};
+  const failedIds = [];
+
+  for (const d of targets) {
+    try {
+      depotsOut[d.id] = await getDepotLive(d, key, nowMs);
+    } catch (err) {
+      failedIds.push(d.id);
+      depotsOut[d.id] = Object.assign(
+        {
+          id: d.id,
+          name: d.name,
+          short: d.short,
+          address: d.address,
+          statId: envStatId(d) || d.statId || null,
+          maxKw: d.maxKw,
+          total: 0,
+          counts: { available: 0, charging: 0, fault: 0, stopped: 0, maintenance: 0, unknown: 0, issue: 0 },
+          summary: { available: 0, charging: 0, issue: 0, total: 0 },
+          updatedAt: null,
+          chargers: [],
+          cached: false,
+        },
+        {
+          error: 'FETCH_FAILED',
+          errorCode: err instanceof UpstreamError ? err.code : 'INTERNAL',
+          message: '공공데이터포털에서 이 영업소 정보를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.',
+        }
+      );
+    }
+  }
+
+  const allFailed = targets.length > 0 && failedIds.length === targets.length;
+  if (allFailed) {
+    const firstCode = depotsOut[failedIds[0]].errorCode || 'UPSTREAM_ERROR';
+    sendJson(
+      res,
+      502,
+      {
+        ok: false,
+        mode: 'live',
+        title: TITLE,
+        generatedAt,
+        error: {
+          code: 'UPSTREAM_UNAVAILABLE',
+          detail: sanitizeMessage(firstCode, key).slice(0, 40),
+          message: '공공데이터포털 응답을 받지 못했습니다. 잠시 후 새로고침해 주세요.',
+        },
+      },
+      headOnly
+    );
+    return;
+  }
+
+  const body = {
+    ok: true,
+    mode: 'live',
+    title: TITLE,
+    generatedAt,
+    source: SOURCE,
+    cacheTtlSeconds: Math.round(cacheTtlMs / 1000),
+    demoNotice: null,
+  };
+  if (failedIds.length) body.partialFailure = failedIds;
+  if (depotParam.type === 'one') body.depot = depotsOut[targets[0].id];
+  else body.depots = depotsOut;
+  sendJson(res, 200, body, headOnly);
+}
+
+// ---------------------------------------------------------------------------
+// 내부 테스트용 노출 (Vercel 동작에는 영향 없음)
+// ---------------------------------------------------------------------------
+handler._internal = {
+  TITLE,
+  DEPOTS,
+  DEMO_RAW,
+  DEMO_NOTICE,
+  DEMO_SNAPSHOT_AT,
+  STATUS_META,
+  CONNECTOR_TYPES,
+  statusCache,
+  discoveryCache,
+  parseApiPayload,
+  parseChargerStatus: parseApiPayload,
+  parseChargerInfo: parseApiPayload,
+  normalizeCharger,
+  buildDepot,
+  buildDemoDepot,
+  pickStation,
+  discoverStatId,
+  resolveStatId,
+  getDepotLive,
+  buildServiceUrl,
+  encodeServiceKey,
+  sanitizeMessage,
+  resolveDepotParam,
+  now: () => nowFn(),
+  setNow: (fn) => {
+    nowFn = typeof fn === 'function' ? fn : () => Date.now();
+  },
+  setCacheTtlMs: (ms) => {
+    cacheTtlMs = Math.max(1, Number(ms) || DEFAULT_CACHE_TTL_SECONDS * 1000);
+  },
+  resetCache: () => {
+    statusCache.clear();
+    discoveryCache.clear();
+  },
+  getCacheTtlMs: () => cacheTtlMs,
+};
+
+module.exports = handler;
+module.exports.default = handler;
